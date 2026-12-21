@@ -56,7 +56,7 @@ KNOWLEDGE_BACKEND = os.getenv("KNOWLEDGE_BACKEND", "sqlite")
 AGENT_NAME = "Assistant"
 AGENT_VOICE = "elevenlabs.josh"
 AGENT_LANGUAGE = "en-US"
-AI_MODEL = os.getenv("AI_MODEL", "gpt-oss-120b")
+AI_MODEL = os.getenv("AI_MODEL", "gpt-6-luna")
 
 # Speech Settings
 END_OF_SPEECH_TIMEOUT = 1700  # ms
