@@ -1104,6 +1104,15 @@ Return ONLY the JSON object, no other text.
             if func_name in agent._tool_registry._swaig_functions:
                 del agent._tool_registry._swaig_functions[func_name]
 
+        # And from the steps that offer them: the SDK refuses to render a step
+        # that names a function the agent doesn't have. The ephemeral agent
+        # has its own copy of the contexts, so this only affects this call.
+        contexts = agent.define_contexts()
+        for func_name in set(functions_to_remove):
+            for context_name, step_name in contexts.steps_offering(func_name):
+                step = contexts.get_context(context_name).get_step(step_name)
+                step.set_functions([f for f in step._functions if f != func_name])
+
         mode = "OWNER" if is_owner_calling else "customer"
         remaining = list(agent._tool_registry._swaig_functions.keys())
         print(f"[Functions] Mode: {mode}")

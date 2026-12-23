@@ -1,5 +1,5 @@
 # SignalWire Agents SDK with RAG support
-signalwire-sdk[search-full]>=3.0.2
+signalwire-sdk[search-full]>=3.18.4
 
 # Agent testing harness
 # signalwire-agent-tester: local dev-only eval harness (was a file:/// path that only
