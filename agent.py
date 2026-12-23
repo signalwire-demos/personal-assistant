@@ -57,6 +57,50 @@ def log_swaig_call(func):
 
 from signalwire import AgentBase
 from signalwire.core.function_result import SwaigFunctionResult
+from signalwire.core.semantic_gate import SemanticGate
+
+
+# Lookups whose result the model may feed straight into one more call: a
+# contact search gives send_email its address, an FAQ miss can fall back to
+# the knowledge base, and today's date or time feeds a calendar check.
+ONE_MORE_CALL = {
+    "search_contacts",
+    "lookup_contact",
+    "search_faqs",
+    "get_current_date",
+    "get_current_time",
+}
+
+
+def speak_after_result(name, args, raw_data, call_next):
+    """Tool middleware: after a function result, the model answers in words.
+
+    Without it the model may call another function straight after a result,
+    and some models chain on with nobody speaking: book the slot they just
+    listed, send an email nobody dictated, move on to the next request.
+    back_to_back_functions(False) sends the next request with tool_choice
+    "none", so the result is spoken and the next function waits for the
+    caller. The tools in ONE_MORE_CALL set True instead, which allows the one
+    follow-up call their result is for, then chaining is off again.
+    """
+    result = call_next(args, raw_data)
+    if isinstance(result, SwaigFunctionResult):
+        result.back_to_back_functions(name in ONE_MORE_CALL)
+    return result
+
+
+def caller_asked(gate_id, question, true_means, false_means, on_fail):
+    """A semantic gate: a decision model checks, before the platform runs the
+    function, that the caller asked for what it's about to do. on_fail is
+    what the model gets instead, with chaining off so it asks the caller."""
+    return SemanticGate(
+        question,
+        threshold=0.8,
+        on_fail=SwaigFunctionResult(on_fail).back_to_back_functions(False),
+        true_means=true_means,
+        false_means=false_means,
+        id=gate_id,
+    )
 
 import config
 from models.database import (
@@ -172,6 +216,10 @@ class EthanAgent(AgentBase):
             record_format="mp3",
             record_stereo=True,
         )
+
+        # Function results, skills' included, are followed by speech
+        # (see speak_after_result)
+        self.add_tool_middleware(speak_after_result)
 
         # Configure language and voice
         self.add_language("English", config.AGENT_LANGUAGE, config.AGENT_VOICE)
@@ -1351,7 +1399,7 @@ Return ONLY the JSON object, no other text.
             "- 'What types of appointments?' → CALL get_appointment_types tool\n"
             "- 'I want to book/schedule' → Ask appointment type, CALL check_calendar_availability, get details, CALL book_appointment\n"
             "- 'What appointments do I have?' → CALL find_my_appointments tool\n"
-            "- 'Cancel my appointment' → CALL find_my_appointments, then CALL cancel_appointment\n\n"
+            "- 'Cancel my appointment' → CALL find_my_appointments, tell them what you found, and CALL cancel_appointment once they say which one to cancel\n\n"
             "BUSINESS INFO:\n"
             "- 'What are your hours?' → CALL get_business_hours tool\n"
             "- 'Are you open?' → CALL check_business_hours tool\n"
@@ -2013,6 +2061,16 @@ Return ONLY the JSON object, no other text.
                 "required": ["caller_name", "caller_phone", "message", "urgency"]
             },
             handler=self._save_message,
+            gates=[caller_asked(
+                "caller_left_message",
+                "In `conversation`, has the caller asked to leave a message, "
+                "and is `message` in `proposed_function` what they asked to "
+                "pass on, either in their own words or as the agent read it "
+                "back and they agreed?",
+                true_means="The caller asked to leave this message, or said yes when the agent read it back.",
+                false_means="The caller hasn't spoken, hasn't asked to leave a message, or said something different.",
+                on_fail="save_message was not run: the caller hasn't asked to leave that message.",
+            )],
             fillers={
                 "en-US": [
                     "Got it...",
@@ -2038,6 +2096,15 @@ Return ONLY the JSON object, no other text.
                 },
             },
             handler=self._transfer_to_owner,
+            gates=[caller_asked(
+                "caller_asked_transfer",
+                "In `conversation`, has the caller asked to speak to a person "
+                "or be transferred, or agreed when the agent had just offered "
+                "to transfer them?",
+                true_means="The caller asked for a person or a transfer, or said yes to the agent's offer of one.",
+                false_means="The caller hasn't spoken, or hasn't asked for or agreed to a transfer.",
+                on_fail="transfer_to_owner was not run: the caller hasn't asked to be transferred.",
+            )],
             fillers={
                 "en-US": [
                     "Connecting you now...",
@@ -2150,6 +2217,17 @@ Return ONLY the JSON object, no other text.
                 "required": ["start_time", "end_time", "appointment_type", "attendee_name", "attendee_email"]
             },
             handler=self._book_appointment,
+            gates=[caller_asked(
+                "caller_chose_time",
+                "In `conversation`, has the caller asked to book an "
+                "appointment and chosen its time, the time of day in "
+                "`start_time` in `proposed_function`, either by saying it or "
+                "by agreeing when the agent had just offered or read back "
+                "that time?",
+                true_means="The caller asked for this time, or said yes when the agent offered or read it back.",
+                false_means="The caller hasn't spoken, hasn't chosen a time, or chose a different one.",
+                on_fail="book_appointment was not run: the caller hasn't chosen that time.",
+            )],
             fillers={
                 "en-US": [
                     "Booking that for you...",
@@ -2176,6 +2254,15 @@ Return ONLY the JSON object, no other text.
                 "required": ["event_id"]
             },
             handler=self._cancel_appointment,
+            gates=[caller_asked(
+                "caller_asked_cancel",
+                "In `conversation`, has the caller asked to cancel a specific "
+                "appointment, either by saying which one or by agreeing when "
+                "the agent had just asked whether to cancel it?",
+                true_means="The caller asked to cancel this appointment, or said yes when the agent asked.",
+                false_means="The caller hasn't spoken, hasn't asked to cancel, or hasn't said which appointment.",
+                on_fail="cancel_appointment was not run: the caller hasn't asked to cancel that appointment.",
+            )],
             fillers={
                 "en-US": [
                     "Canceling that...",
@@ -2207,6 +2294,16 @@ Return ONLY the JSON object, no other text.
                 "required": ["event_id", "response"]
             },
             handler=self._respond_to_invite,
+            gates=[caller_asked(
+                "caller_chose_reply",
+                "In `conversation`, has the caller asked to answer a calendar "
+                "invitation with the reply in `response` in "
+                "`proposed_function`, either by saying it or by agreeing when "
+                "the agent had just read that reply back?",
+                true_means="The caller gave this reply to the invitation, or said yes when the agent read it back.",
+                false_means="The caller hasn't spoken, hasn't asked to answer an invitation, or gave a different reply.",
+                on_fail="respond_to_invite was not run: the caller hasn't given that reply.",
+            )],
             fillers={
                 "en-US": [
                     "Sending that response...",
@@ -2249,6 +2346,16 @@ Return ONLY the JSON object, no other text.
                 "required": ["event_id"]
             },
             handler=self._update_appointment,
+            gates=[caller_asked(
+                "caller_asked_change",
+                "In `conversation`, has the caller asked to change an "
+                "appointment the way `proposed_function` does (its new time, "
+                "title or notes), either by saying the change or by agreeing "
+                "when the agent had just read it back?",
+                true_means="The caller asked for this change, or said yes when the agent read it back.",
+                false_means="The caller hasn't spoken, hasn't asked to change an appointment, or asked for a different change.",
+                on_fail="update_appointment was not run: the caller hasn't asked for that change.",
+            )],
             fillers={
                 "en-US": [
                     "Updating that...",
@@ -2293,6 +2400,17 @@ Return ONLY the JSON object, no other text.
                 "required": ["to_email", "subject", "message"]
             },
             handler=self._send_email,
+            gates=[caller_asked(
+                "caller_dictated_email",
+                "In `conversation`, has the caller asked to send an email to "
+                "the recipient in `to_email` in `proposed_function` (someone "
+                "they named, or the sender of an email they asked to reply "
+                "to), with the content in `message`, either in their own "
+                "words or as the agent read it back and they agreed?",
+                true_means="The caller asked to send this email to this person, or said yes when the agent read it back.",
+                false_means="The caller hasn't spoken, hasn't asked to send an email, or asked for a different recipient or content.",
+                on_fail="send_email was not run: the caller hasn't asked to send that email.",
+            )],
             fillers={
                 "en-US": [
                     "Sending that...",
@@ -2335,6 +2453,16 @@ Return ONLY the JSON object, no other text.
                 "required": ["message"]
             },
             handler=self._email_owner,
+            gates=[caller_asked(
+                "caller_wrote_to_owner",
+                "In `conversation`, has the caller asked to send a message or "
+                "email to the business owner, and is `message` in "
+                "`proposed_function` what they asked to send, either in their "
+                "own words or as the agent read it back and they agreed?",
+                true_means="The caller asked to send the owner this message, or said yes when the agent read it back.",
+                false_means="The caller hasn't spoken, hasn't asked to contact the owner, or said something different.",
+                on_fail="email_owner was not run: the caller hasn't asked to send that message.",
+            )],
             fillers={
                 "en-US": [
                     "Sending that over...",
@@ -2625,6 +2753,15 @@ Return ONLY the JSON object, no other text.
                 "required": ["message_id"]
             },
             handler=self._delete_message,
+            gates=[caller_asked(
+                "caller_asked_delete",
+                "In `conversation`, has the caller asked to delete a specific "
+                "message, either by saying which one or by agreeing when the "
+                "agent had just asked whether to delete it?",
+                true_means="The caller asked to delete this message, or said yes when the agent asked.",
+                false_means="The caller hasn't spoken, hasn't asked to delete a message, or hasn't said which one.",
+                on_fail="delete_message was not run: the caller hasn't asked to delete that message.",
+            )],
             fillers={
                 "en-US": [
                     "Deleting that...",
